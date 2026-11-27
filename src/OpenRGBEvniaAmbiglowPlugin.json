@@ -1,0 +1,8 @@
+{
+    "Id": "org.openrgb.plugin.philips-evnia-ambiglow",
+    "Name": "Philips Evnia Ambiglow",
+    "VersionStr": "0.1.0",
+    "Commit": "",
+    "Url": "https://github.com/dejaeghered/openrgb-evnia-ambiglow-plugin",
+    "OpenRGBPluginAPIVersion": 5
+}
