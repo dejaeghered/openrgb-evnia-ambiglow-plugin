@@ -24,7 +24,7 @@ An OpenRGB plugin that gives you per-LED control of the **Ambiglow** LEDs built 
 
 | Monitor | USB ID | LEDs (zones) | Colour order |
 |---|---|---|---|
-| Evnia 34M2C8600 | `0CF2:A201` (ENE 6K7732) | 46 (rear 14, middle strip 18, underside 14) | RGB, blue one LED later (corrected) |
+| Evnia 34M2C8600 | `0CF2:A201` (ENE 6K7732) | 46 (rear 14, middle strip 18, underside 14) | RGB |
 | Evnia 32M2N6901A | `0CF2:B219` | 34 (rear 18, middle strip 16) | RBG |
 
 The test system was Windows 11 with OpenRGB 1.1 (commit `8e16de2`) and Qt 6.8.3.
@@ -55,11 +55,12 @@ Models without a USB upstream port (for example the 32M2C5501) can't be controll
 ## Known limitations
 
 - **The plugin only runs while the OpenRGB window is open.** OpenRGB plugins are loaded by the window, not by the OpenRGB Windows service.
-- **While OpenRGB has a monitor's LEDs, the monitor's OSD Ambiglow setting has no effect.** If the monitor takes its LEDs back, the plugin takes them again within a second. To use the OSD's own modes again, untick **Enabled** for that monitor.
-- **If OpenRGB crashes while it has the LEDs,** they keep the last frame. When the plugin next starts, the monitor is released to its **Static** mode, because its earlier mode is unknown. Run `ambiglow_probe release`, or pick a mode in the OSD, to recover by hand.
+- **While OpenRGB has a monitor's LEDs, the monitor's OSD Ambiglow setting has no effect.** If the monitor takes its LEDs back, the plugin takes them again within a second. To use the OSD's own modes again, untick **OpenRGB control** for that monitor.
+- **On the 34M2C8600 the plugin drives the LEDs through the monitor's own Static mode**, so the OSD shows Ambiglow as *Static* while OpenRGB has them. Picking another mode in the OSD is undone within a second.
+- **If OpenRGB crashes while it has the LEDs,** they keep the last frame. When the plugin next starts, the monitor is released to its **Static** mode, because its earlier mode is unknown (on the 34M2C8600 the last frame stays as the Static colour). Run `ambiglow_probe release`, or pick a mode and colour in the OSD, to recover by hand.
 - **The monitor's own brightness setting is ignored under USB control.** Brightness is applied by scaling the colours.
 - **The colour byte order differs per model** (the 32M2N6901A uses R,B,G). Unknown models default to R,G,B; change *Color order* in the tab if colours come out swapped.
-- **The 34M2C8600 shows each LED's blue one LED out of step** with its red and green. The plugin corrects this for that model by writing blue one LED later. Without the correction, solid colours still look right, but effects with single lit LEDs (such as Starry Night) show red and green spots. If another model shows that pattern, please report it.
+- **The 34M2C8600's USB-control frame buffer shows each LED's blue one LED out of step** with its red and green: effects with single lit LEDs (such as Starry Night) show red and green spots, and the last underside LED looks red. That's why the plugin uses the Static colour buffer on that model instead. If another model shows that pattern, please report it.
 - **Direct mode only.** Animated effects come from OpenRGB, so they only run while OpenRGB runs.
 - **Windows only, as built and tested.** The protocol code is portable, but Linux builds are untested and would need a udev rule.
 
@@ -109,14 +110,16 @@ In both, `wValue` is 0 and `wIndex` is a register address.
 
 | Address | Size | Meaning |
 |---|---|---|
-| `0xE020`, `0xE030` | 16 B each | Control blocks A and B. Byte 0 = USB control on, byte 1 = OSD effect (`0x01` Static, `0x0B` Follow Video), byte 15 = apply flag (the firmware clears it once applied). |
+| `0xE020`, `0xE030`, … | 16 B each | One control block per zone (A, B, C, …). Byte 0 = USB control on, byte 1 = OSD effect (`0x01` Static, `0x0B` Follow Video), byte 15 = apply flag (the firmware clears it once applied). |
 | `0xE0A0` | 2 + 2·n B | Zone table: zone count, then each zone's LED count (big-endian u16). |
-| `0xE100` | 3 B per LED | Frame buffer, one colour triplet per LED in the model's byte order. |
+| `0xE100` | 3 B per LED | Frame buffer under USB control, one colour triplet per LED in the model's byte order. |
+| `0xC450` | 3 B per LED | The OSD's Static colour per LED (R,G,B). |
 
-- **Take control:** save blocks A and B, then write `01 00 02 04 00 05 00 00 00 02 FF 00 00 00 00 01` to both.
+- **Take control:** save every zone's block, then write `01 00 02 04 00 05 00 00 00 02 FF 00 00 00 00 01` to each.
 - **Show colours:** write the frame to `0xE100`.
 - **Give control back:** write the saved blocks back with byte 0 = `00` and the apply flag (byte 15) = `01`. Without the apply flag the monitor keeps showing the last frame.
-- **Timeouts:** there's no idle timeout, so the plugin needs no keep-alive. Once a second it checks byte 0 of block A, to notice when the monitor has taken its LEDs back.
+- **34M2C8600:** instead of taking control, the plugin saves the blocks and the `0xC450` colours, sets every block to Static (`00 01 02 00 00 05 00 … 01`) and writes frames to `0xC450`. Giving control back restores the colours, then the blocks.
+- **Timeouts:** there's no idle timeout, so the plugin needs no keep-alive. Once a second it checks every block, to notice when the monitor has taken its LEDs back.
 
 ## Credits
 

@@ -84,7 +84,11 @@ static std::vector<Monitor> OpenAll(libusb_context* ctx)
             continue;
         }
 
-        if(!monitor.device->ReadZones(monitor.zones))
+        if(monitor.device->ReadZones(monitor.zones))
+        {
+            monitor.device->SetZones(monitor.zones);
+        }
+        else
         {
             monitor.zones = { model->default_leds };
         }
@@ -137,8 +141,11 @@ int main(int argc, char** argv)
             printf("%s  0cf2:%04x  serial %s  product \"%s\"  USB %s\n", m.model->model, m.device->GetPID(),
                    m.device->GetSerial().c_str(), m.device->GetProduct().c_str(), m.device->GetPortPathString().c_str());
             printf("    %u LEDs (%s), color order %s, %s\n", leds, zones.c_str(), m.model->color_order,
-                   EvniaAmbiglowDevice::SnapshotIsCaptured(snapshot) ? "under USB control" : "controlled by the monitor");
-            printf("    control A: %s\n    control B: %s\n", Hex(snapshot.data(), 16).c_str(), Hex(snapshot.data() + 16, 16).c_str());
+                   m.device->SnapshotIsCaptured(snapshot) ? "under USB control" : "controlled by the monitor");
+            for(std::size_t offset = 0; offset + 16 <= m.device->GetControlBlocks() * 16u && offset + 16 <= snapshot.size(); offset += 16)
+            {
+                printf("    control %c (0x%04X): %s\n", (char)('A' + offset / 16), (unsigned int)(0xE020 + offset), Hex(snapshot.data() + offset, 16).c_str());
+            }
         }
 
         if(command == "color" && argc > 2 && !monitors.empty())
@@ -153,9 +160,9 @@ int main(int argc, char** argv)
                 Monitor& m = monitors[idx];
                 m.device->ReadControl(snapshots[idx]);
 
-                if(EvniaAmbiglowDevice::SnapshotIsCaptured(snapshots[idx]))
+                if(m.device->SnapshotIsCaptured(snapshots[idx]))
                 {
-                    snapshots[idx] = EvniaAmbiglowDevice::DefaultStaticSnapshot();
+                    snapshots[idx] = m.device->DefaultStaticSnapshot();
                 }
 
                 unsigned int         leds = std::accumulate(m.zones.begin(), m.zones.end(), 0u);
@@ -168,7 +175,6 @@ int main(int argc, char** argv)
                     rgb.push_back((uint8_t)value);
                 }
                 ApplyColorOrder(rgb, m.model->color_order);
-                ApplySlotShift(rgb, m.model->slot_shift);
 
                 if(!m.device->Capture() || !m.device->WriteFrame(rgb))
                 {
@@ -197,9 +203,9 @@ int main(int argc, char** argv)
                 EvniaAmbiglowDevice::ControlSnapshot snapshot;
                 m.device->ReadControl(snapshot);
 
-                if(EvniaAmbiglowDevice::SnapshotIsCaptured(snapshot))
+                if(m.device->SnapshotIsCaptured(snapshot))
                 {
-                    snapshot = EvniaAmbiglowDevice::DefaultStaticSnapshot();
+                    snapshot = m.device->DefaultStaticSnapshot();
                 }
 
                 bool ok = m.device->Release(snapshot);

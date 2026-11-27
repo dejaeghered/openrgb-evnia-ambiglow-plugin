@@ -475,7 +475,15 @@ void AmbiglowManager::Scan()
         std::vector<unsigned int> zones;
         bool                      zones_from_device = device->ReadZones(zones);
 
-        if(!zones_from_device)
+        if(zones_from_device)
+        {
+            /*---------------------------------------------*\
+            | One control block per zone: a monitor with    |
+            | three zones needs block C for its third zone  |
+            \*---------------------------------------------*/
+            device->SetZones(zones);
+        }
+        else
         {
             zones = { model->default_leds };
             PLUGIN_LOG(PLUGIN_LL_WARNING, "%s %s: zone table unreadable, assuming %u LEDs in one zone", model->model, key.c_str(), model->default_leds);
@@ -668,12 +676,12 @@ bool AmbiglowManager::TakeControl(Entry& entry, const std::string& key)
     | it had the LEDs): the monitor's own state is lost, so |
     | release to Static unless we still know it.            |
     \*-----------------------------------------------------*/
-    if(EvniaAmbiglowDevice::SnapshotIsCaptured(snapshot))
+    if(entry.device->SnapshotIsCaptured(snapshot))
     {
         if(!entry.have_snapshot)
         {
             PLUGIN_LOG(PLUGIN_LL_INFO, "%s was already under USB control; it will be released to the Static mode", key.c_str());
-            entry.snapshot      = EvniaAmbiglowDevice::DefaultStaticSnapshot();
+            entry.snapshot      = entry.device->DefaultStaticSnapshot();
             entry.have_snapshot = true;
         }
     }
@@ -897,11 +905,6 @@ void AmbiglowManager::Service(uint64_t now)
         }
 
         ApplyColorOrder(rgb, job.color_order);
-
-        if(entry.model != nullptr)
-        {
-            ApplySlotShift(rgb, entry.model->slot_shift);
-        }
 
         if(!entry.device->WriteFrame(rgb))
         {

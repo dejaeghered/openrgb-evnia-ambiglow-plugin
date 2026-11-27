@@ -24,13 +24,16 @@
 #define REQ_WRITE                   0x80
 #define USB_TIMEOUT_MS              1000
 
-#define ADDR_CONTROL_A              0xE020
-#define ADDR_CONTROL_B              0xE030
+#define ADDR_CONTROL_BASE           0xE020  /* one 16-byte block per zone, up to 8 */
+#define MIN_CONTROL_BLOCKS          2
 #define ADDR_ZONE_TABLE             0xE0A0
-#define ADDR_FRAME                  0xE100
+#define ADDR_FRAME                  0xE100  /* frames while under USB control           */
+#define ADDR_STATIC_COLORS          0xC450  /* the Static mode's colour per LED         */
 
 #define CONTROL_BLOCK_SIZE          16
 #define CONTROL_ENABLE_BYTE         0       /* 1 = LEDs under USB (app) control         */
+#define CONTROL_MODE_BYTE           1       /* OSD effect: 0x01 Static, 0x0B Follow Video */
+#define MODE_STATIC                 0x01
 #define CONTROL_APPLY_BYTE          15      /* set to 1 to apply; firmware clears it    */
 
 #define MAX_ZONES                   8
@@ -48,13 +51,23 @@ static const uint8_t capture_block[CONTROL_BLOCK_SIZE] =
 };
 
 /*---------------------------------------------------------*\
+| A block as the 34M2C8600 reports it in the OSD's Static   |
+| mode (byte 15, the apply flag, is set when written)       |
+\*---------------------------------------------------------*/
+static const uint8_t static_block[CONTROL_BLOCK_SIZE] =
+{
+    0x00, 0x01, 0x02, 0x00, 0x00, 0x05, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
+
+/*---------------------------------------------------------*\
 | Known models                                              |
 \*---------------------------------------------------------*/
 static const std::vector<EvniaModel> models =
 {
-    { 0xA201, "Evnia 34M2C8600",  "ENE 6K7732", "RGB", 46, { "Rear", "Middle strip", "Underside" }, true,  { 0, 0, 1 } },
-    { 0xB219, "Evnia 32M2N6901A", "ENE",        "RBG", 34, { "Rear", "Middle strip" },              true,  { 0, 0, 0 } },
-    { 0xB201, "Evnia 49M2C8900",  "ENE KB7730", "RGB", 44, { },                                     false, { 0, 0, 0 } },
+    { 0xA201, "Evnia 34M2C8600",  "ENE 6K7732", "RGB", 46, { "Rear", "Middle strip", "Underside" }, true,  true  },
+    { 0xB219, "Evnia 32M2N6901A", "ENE",        "RBG", 34, { "Rear", "Middle strip" },              true,  false },
+    { 0xB201, "Evnia 49M2C8900",  "ENE KB7730", "RGB", 44, { },                                     false, false },
 };
 
 const EvniaModel* FindEvniaModel(uint16_t pid)
@@ -106,29 +119,6 @@ void ApplyColorOrder(std::vector<uint8_t>& rgb, const std::string& order)
     }
 }
 
-void ApplySlotShift(std::vector<uint8_t>& data, const unsigned int shift[3])
-{
-    unsigned int max_shift = (std::max)({ shift[0], shift[1], shift[2] });
-
-    if(max_shift == 0)
-    {
-        return;
-    }
-
-    std::size_t          leds = data.size() / 3;
-    std::vector<uint8_t> out((leds + max_shift) * 3, 0);
-
-    for(std::size_t led = 0; led < leds; led++)
-    {
-        for(unsigned int pos = 0; pos < 3; pos++)
-        {
-            out[(led + shift[pos]) * 3 + pos] = data[led * 3 + pos];
-        }
-    }
-
-    data.swap(out);
-}
-
 /*---------------------------------------------------------*\
 | Device                                                    |
 \*---------------------------------------------------------*/
@@ -137,6 +127,9 @@ EvniaAmbiglowDevice::EvniaAmbiglowDevice()
     handle      = nullptr;
     pid         = 0;
     last_error  = 0;
+    control_blocks = MIN_CONTROL_BLOCKS;
+    led_count      = 0;
+    static_buffer  = false;
 }
 
 EvniaAmbiglowDevice::~EvniaAmbiglowDevice()
@@ -202,6 +195,12 @@ bool EvniaAmbiglowDevice::Open(libusb_device* dev, std::string& error)
 
     pid       = desc.idProduct;
     port_path = GetPortPath(dev);
+
+    const EvniaModel* model = FindEvniaModel(pid);
+
+    control_blocks = MIN_CONTROL_BLOCKS;
+    led_count      = (model != nullptr) ? model->default_leds : 0;
+    static_buffer  = (model != nullptr) && model->static_buffer;
 
     int ret = libusb_open(dev, &handle);
 
@@ -361,52 +360,120 @@ bool EvniaAmbiglowDevice::ReadZones(std::vector<unsigned int>& zones)
     return(true);
 }
 
-bool EvniaAmbiglowDevice::ReadControl(ControlSnapshot& snapshot)
+void EvniaAmbiglowDevice::SetZones(const std::vector<unsigned int>& zones)
 {
-    return(Read(ADDR_CONTROL_A, snapshot.data(), (uint16_t)snapshot.size()));
+    unsigned int total = 0;
+
+    for(unsigned int length : zones)
+    {
+        total += length;
+    }
+
+    control_blocks = std::min<unsigned int>(std::max<unsigned int>((unsigned int)zones.size(), MIN_CONTROL_BLOCKS), MAX_ZONES);
+    led_count      = std::min<unsigned int>(total, MAX_LEDS);
 }
 
-bool EvniaAmbiglowDevice::IsCaptured(bool& captured)
+bool EvniaAmbiglowDevice::ReadControl(ControlSnapshot& snapshot)
 {
-    uint8_t block[CONTROL_BLOCK_SIZE];
+    std::size_t blocks = control_blocks * CONTROL_BLOCK_SIZE;
+    std::size_t colors = static_buffer ? led_count * 3 : 0;
 
-    if(!Read(ADDR_CONTROL_A, block, sizeof(block)))
+    snapshot.assign(blocks + colors, 0);
+
+    if(!Read(ADDR_CONTROL_BASE, snapshot.data(), (uint16_t)blocks))
     {
         return(false);
     }
 
-    captured = (block[CONTROL_ENABLE_BYTE] == 0x01);
+    return(colors == 0 || Read(ADDR_STATIC_COLORS, snapshot.data() + blocks, (uint16_t)colors));
+}
+
+bool EvniaAmbiglowDevice::IsCaptured(bool& captured)
+{
+    /*-----------------------------------------------------*\
+    | Captured only while every zone's block is; the OSD    |
+    | may take back a single zone. For Static-buffer models |
+    | "captured" means every zone is in Static.             |
+    \*-----------------------------------------------------*/
+    std::vector<uint8_t> blocks(control_blocks * CONTROL_BLOCK_SIZE, 0);
+
+    if(!Read(ADDR_CONTROL_BASE, blocks.data(), (uint16_t)blocks.size()))
+    {
+        return(false);
+    }
+
+    captured = true;
+
+    for(std::size_t offset = 0; offset < blocks.size(); offset += CONTROL_BLOCK_SIZE)
+    {
+        bool ok = static_buffer
+                ? (blocks[offset + CONTROL_ENABLE_BYTE] == 0x00 && blocks[offset + CONTROL_MODE_BYTE] == MODE_STATIC)
+                : (blocks[offset + CONTROL_ENABLE_BYTE] == 0x01);
+
+        if(!ok)
+        {
+            captured = false;
+        }
+    }
+
     return(true);
 }
 
-bool EvniaAmbiglowDevice::SnapshotIsCaptured(const ControlSnapshot& snapshot)
-{
-    return(snapshot[CONTROL_ENABLE_BYTE] == 0x01 || snapshot[CONTROL_BLOCK_SIZE + CONTROL_ENABLE_BYTE] == 0x01);
-}
-
-EvniaAmbiglowDevice::ControlSnapshot EvniaAmbiglowDevice::DefaultStaticSnapshot()
+bool EvniaAmbiglowDevice::SnapshotIsCaptured(const ControlSnapshot& snapshot) const
 {
     /*-----------------------------------------------------*\
-    | Both blocks as the 34M2C8600 reports them in the      |
-    | OSD's Static mode. Used to give the LEDs back when    |
-    | the real state is unknown (e.g. after a crash).       |
+    | A Static-buffer model left behind by a crash looks    |
+    | like the OSD's Static mode and is restored as such    |
     \*-----------------------------------------------------*/
-    static const uint8_t block[CONTROL_BLOCK_SIZE] =
+    if(static_buffer)
     {
-        0x00, 0x01, 0x02, 0x00, 0x00, 0x05, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
-    };
+        return(false);
+    }
 
+    for(std::size_t offset = 0; offset + CONTROL_BLOCK_SIZE <= snapshot.size(); offset += CONTROL_BLOCK_SIZE)
+    {
+        if(snapshot[offset + CONTROL_ENABLE_BYTE] == 0x01)
+        {
+            return(true);
+        }
+    }
+
+    return(false);
+}
+
+EvniaAmbiglowDevice::ControlSnapshot EvniaAmbiglowDevice::DefaultStaticSnapshot() const
+{
+    /*-----------------------------------------------------*\
+    | Every block in the OSD's Static mode. Used to give    |
+    | the LEDs back when the real state is unknown (e.g.    |
+    | after a crash).                                       |
+    \*-----------------------------------------------------*/
     ControlSnapshot snapshot;
-    memcpy(snapshot.data(),                      block, CONTROL_BLOCK_SIZE);
-    memcpy(snapshot.data() + CONTROL_BLOCK_SIZE, block, CONTROL_BLOCK_SIZE);
+
+    for(unsigned int idx = 0; idx < control_blocks; idx++)
+    {
+        snapshot.insert(snapshot.end(), static_block, static_block + CONTROL_BLOCK_SIZE);
+    }
+
     return(snapshot);
 }
 
 bool EvniaAmbiglowDevice::Capture()
 {
-    return(Write(ADDR_CONTROL_A, capture_block, CONTROL_BLOCK_SIZE)
-        && Write(ADDR_CONTROL_B, capture_block, CONTROL_BLOCK_SIZE));
+    for(unsigned int idx = 0; idx < control_blocks; idx++)
+    {
+        uint8_t block[CONTROL_BLOCK_SIZE];
+
+        memcpy(block, static_buffer ? static_block : capture_block, CONTROL_BLOCK_SIZE);
+        block[CONTROL_APPLY_BYTE] = 0x01;
+
+        if(!Write((uint16_t)(ADDR_CONTROL_BASE + idx * CONTROL_BLOCK_SIZE), block, CONTROL_BLOCK_SIZE))
+        {
+            return(false);
+        }
+    }
+
+    return(true);
 }
 
 bool EvniaAmbiglowDevice::WriteFrame(const std::vector<uint8_t>& data)
@@ -414,6 +481,16 @@ bool EvniaAmbiglowDevice::WriteFrame(const std::vector<uint8_t>& data)
     if(data.empty() || data.size() > 3 * MAX_LEDS)
     {
         return(true);
+    }
+
+    if(static_buffer)
+    {
+        /*-------------------------------------------------*\
+        | Never write past the LEDs: firmware data follows  |
+        \*-------------------------------------------------*/
+        std::size_t length = std::min<std::size_t>(data.size(), led_count * 3);
+
+        return(length == 0 || Write(ADDR_STATIC_COLORS, data.data(), (uint16_t)length));
     }
 
     return(Write(ADDR_FRAME, data.data(), (uint16_t)data.size()));
@@ -424,18 +501,31 @@ bool EvniaAmbiglowDevice::Release(const ControlSnapshot& snapshot)
     /*-----------------------------------------------------*\
     | Restoring the blocks only takes effect with the apply |
     | byte set; without it the LEDs keep the last frame.    |
+    | Saved Static colours go back first.                   |
     \*-----------------------------------------------------*/
-    uint8_t block_a[CONTROL_BLOCK_SIZE];
-    uint8_t block_b[CONTROL_BLOCK_SIZE];
+    std::size_t blocks = std::min<std::size_t>(snapshot.size(), control_blocks * CONTROL_BLOCK_SIZE);
 
-    memcpy(block_a, snapshot.data(),                      CONTROL_BLOCK_SIZE);
-    memcpy(block_b, snapshot.data() + CONTROL_BLOCK_SIZE, CONTROL_BLOCK_SIZE);
+    if(static_buffer && led_count > 0 && snapshot.size() == blocks + led_count * 3)
+    {
+        if(!Write(ADDR_STATIC_COLORS, snapshot.data() + blocks, (uint16_t)(led_count * 3)))
+        {
+            return(false);
+        }
+    }
 
-    block_a[CONTROL_ENABLE_BYTE] = 0x00;
-    block_b[CONTROL_ENABLE_BYTE] = 0x00;
-    block_a[CONTROL_APPLY_BYTE]  = 0x01;
-    block_b[CONTROL_APPLY_BYTE]  = 0x01;
+    for(std::size_t offset = 0; offset + CONTROL_BLOCK_SIZE <= blocks; offset += CONTROL_BLOCK_SIZE)
+    {
+        uint8_t block[CONTROL_BLOCK_SIZE];
 
-    return(Write(ADDR_CONTROL_A, block_a, CONTROL_BLOCK_SIZE)
-        && Write(ADDR_CONTROL_B, block_b, CONTROL_BLOCK_SIZE));
+        memcpy(block, snapshot.data() + offset, CONTROL_BLOCK_SIZE);
+        block[CONTROL_ENABLE_BYTE] = 0x00;
+        block[CONTROL_APPLY_BYTE]  = 0x01;
+
+        if(!Write((uint16_t)(ADDR_CONTROL_BASE + offset), block, CONTROL_BLOCK_SIZE))
+        {
+            return(false);
+        }
+    }
+
+    return(true);
 }

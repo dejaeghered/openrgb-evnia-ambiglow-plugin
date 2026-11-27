@@ -37,12 +37,14 @@ struct EvniaModel
     bool                        verified;       /* tested on real hardware                  */
 
     /*-----------------------------------------------------*\
-    | Per byte position of an LED (after reordering), how   |
-    | many LED slots later the firmware expects it. The     |
-    | 34M2C8600 shows each slot's third byte (blue) on the  |
-    | previous LED, so blue must be written one slot later. |
+    | true: show frames through the monitor's own Static    |
+    | mode (colour buffer 0xC450) instead of taking USB     |
+    | control and writing 0xE100. On the 34M2C8600 the      |
+    | 0xE100 path shows each LED's blue on the previous LED |
+    | and cannot drive the last LED's blue fully; the       |
+    | Static buffer has neither problem.                    |
     \*-----------------------------------------------------*/
-    unsigned int                slot_shift[3];
+    bool                        static_buffer;
 };
 
 const EvniaModel*   FindEvniaModel(uint16_t pid);
@@ -53,20 +55,16 @@ bool                IsValidColorOrder(const std::string& order);
 \*---------------------------------------------------------*/
 void                ApplyColorOrder(std::vector<uint8_t>& rgb, const std::string& order);
 
-/*---------------------------------------------------------*\
-| Moves each byte position to its model's slot; the buffer  |
-| grows by the largest shift                                |
-\*---------------------------------------------------------*/
-void                ApplySlotShift(std::vector<uint8_t>& data, const unsigned int shift[3]);
-
 class EvniaAmbiglowDevice
 {
 public:
     /*-----------------------------------------------------*\
-    | Control blocks A (0xE020) and B (0xE030), 16 bytes    |
-    | each, as read before taking control                   |
+    | Control blocks, 16 bytes each from 0xE020: one per    |
+    | zone (A = 0xE020, B = 0xE030, C = 0xE040, ...), as    |
+    | read before taking control. For Static-buffer models  |
+    | followed by the Static colours (3 bytes per LED).     |
     \*-----------------------------------------------------*/
-    typedef std::array<uint8_t, 32> ControlSnapshot;
+    typedef std::vector<uint8_t> ControlSnapshot;
 
     EvniaAmbiglowDevice();
     ~EvniaAmbiglowDevice();
@@ -91,14 +89,25 @@ public:
     \*-----------------------------------------------------*/
     bool                        ReadZones(std::vector<unsigned int>& zones);
 
+    /*-----------------------------------------------------*\
+    | Zone layout as read with ReadZones: one control block |
+    | per zone (at least two) is taken over and restored.   |
+    | Until set, two blocks and the model's default LED     |
+    | count are used.                                       |
+    \*-----------------------------------------------------*/
+    void                        SetZones(const std::vector<unsigned int>& zones);
+    unsigned int                GetControlBlocks() const { return(control_blocks); }
+
     bool                        ReadControl(ControlSnapshot& snapshot);
     bool                        IsCaptured(bool& captured);
-    static bool                 SnapshotIsCaptured(const ControlSnapshot& snapshot);
-    static ControlSnapshot      DefaultStaticSnapshot();
+    bool                        SnapshotIsCaptured(const ControlSnapshot& snapshot) const;
+    ControlSnapshot             DefaultStaticSnapshot() const;
 
     /*-----------------------------------------------------*\
     | Take the LEDs from the monitor, push a frame, give    |
-    | them back (restoring the given control blocks)        |
+    | them back (restoring the given snapshot). Static-     |
+    | buffer models are "taken" by switching every zone to  |
+    | Static; frames then go to the Static colour buffer.   |
     \*-----------------------------------------------------*/
     bool                        Capture();
     bool                        WriteFrame(const std::vector<uint8_t>& data);
@@ -118,6 +127,9 @@ private:
     std::string                 product;
     std::string                 port_path;
     int                         last_error;
+    unsigned int                control_blocks;
+    unsigned int                led_count;
+    bool                        static_buffer;
 
     bool                        Read(uint16_t address, uint8_t* data, uint16_t length);
     bool                        Write(uint16_t address, const uint8_t* data, uint16_t length);

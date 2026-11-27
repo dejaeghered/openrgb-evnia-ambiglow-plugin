@@ -9,13 +9,14 @@ Goal: an OpenRGB plugin, like [openrgb-wireless-strimer-plugin](https://github.c
 All transfers are on EP0 of interface 0. `wValue = 0`, `wIndex = address`.
 - **Read:** `0xC0 / 0x81 / 0 / addr`. **Write:** `0x40 / 0x80 / 0 / addr`.
 - **Detect:** `0xE0A0` = zone count, then the zone lengths as u16 (here `00 03 | 00 0E 00 12 00 0E` → 14/18/14 = 46 LEDs).
-- **Capture (any OSD mode):** read and keep a snapshot of `0xE020–0xE05F` (64 B). Then write `01 00 02 04 00 05 00 00 00 02 FF 00 00 00 00 01` to `0xE020` and to `0xE030`. The firmware clears byte 15 once it applies the block.
+- **Control blocks: one 16-byte block per zone** from `0xE020` (A = `0xE020`, B = `0xE030`, C = `0xE040`, …). A monitor with three zones (34M2C8600) needs block C too, or its third zone (the underside) stays on the OSD effect.
+- **Capture (any OSD mode):** read and keep a snapshot of every zone's block. Then write `01 00 02 04 00 05 00 00 00 02 FF 00 00 00 00 01` to each block. The firmware clears byte 15 once it applies the block.
 - **Frame:** write 3·N bytes of R,G,B to `0xE100`.
-- **Release:** write the snapshot of block A back to `0xE020` and block B back to `0xE030`, **with byte 15 set to `01` (the apply flag)**. The firmware clears it within 0.5 s and the OSD's mode takes effect again.
+- **Release:** write each block's snapshot back, **with byte 15 set to `01` (the apply flag)**. The firmware clears it within 0.5 s and the OSD's mode takes effect again.
   - Verified: restoring Static that way brought the purple back.
   - **Writing the snapshot with byte 15 = `00` does not apply.** The registers showed Static, but the LEDs stayed on the last captured frame (solid green).
   - Earlier, a release to Follow Video *seemed* to work without the flag. It's unclear whether that applied or something else happened, so always set the flag.
-- **Fallback (no capture):** if the OSD is in Static (control byte 1 = `0x01`), frames written to `0xC450` show directly. That's the Static colour buffer, which is what the HyperHDR fork uses.
+- **Static-buffer path (no capture):** with every block in Static (`00 01 02 00 00 05 00 … 01`), frames written to `0xC450` show directly. That's the Static colour buffer, which is what the HyperHDR fork uses. **The plugin uses this path for the 34M2C8600**, because its `0xE100` path misplaces blue (see below). Release restores the saved `0xC450` colours, then the blocks.
 - **Physical order (34M2C8600; "right" as reported by the user looking at the rear):**
   - Zone 0, idx 0–13: rear perimeter LEDs, starting bottom-right and going up and around.
   - Zone 1, idx 14–31: the middle (vertical) strip, running downward.
@@ -132,6 +133,12 @@ https://github.com/tomasf/evnia is a macOS Swift library for the **49M2C8900**. 
 - Uniform colours can't show this (every slot is equal), which is why every earlier test passed.
 - Plugin: `EvniaModel::slot_shift` = `{0,0,1}` for A201 only. The 32M2N6901A shows effects correctly (user observation) and keeps `{0,0,0}`. The 49M2C8900 is unknown.
 - Not verified per zone: tested on the rear; the corrected star effect looked right on the whole monitor.
+
+## 34M2C8600: underside and last LED; switch to the Static buffer (2026-11-27)
+- **Underside not reacting:** only blocks A and B were captured, so zone 3 (the underside) stayed on Follow Video, and Identify didn't light it. **Each zone has its own control block**; capturing block C (`0xE040`) too made the underside follow. (The earlier note that block C "made no visible difference" came from a test where the underside wasn't being watched.)
+- **Last underside LED red:** with the blue shift, LED 45's blue lives in slot 46, past the 46 LEDs. Single-byte tests ([tools/lastled_test.py](tools/lastled_test.py)) showed slot 45 R/G and slot 46 B do drive that LED, and the bytes read back intact at 60 fps ([tools/lastled_test2.py](tools/lastled_test2.py)), yet its blue stays visibly dimmer than the others, so purple looks red. The same LED is fine in the OSD's own Static mode.
+- **Static-buffer path** ([tools/static_path_test.py](tools/static_path_test.py)): all blocks set to Static, frames written to `0xC450` as plain R,G,B. All purple, all blue, a single last LED and a single white LED running at 60 fps were all correct: **no blue shift, last LED correct, smooth**. The plugin now uses this for A201 only (`EvniaModel::static_buffer`); `slot_shift` is gone. The 32M2N6901A keeps the capture + `0xE100` path.
+- Side effects: the OSD shows Ambiglow as Static while the plugin drives it; if the user picks another mode there, the plugin sets Static again within a second. A crash leaves the last frame as the Static colour (it can't be told apart from a real Static setting). Unknown: whether the firmware ever saves `0xC450` to non-volatile memory.
 
 ## Other findings from the plugin test (2026-11-27)
 - **Clean shutdown works:** when OpenRGB was stopped through its scheduled task, the plugin's `Unload` released both monitors (both "released to the monitor" 5 ms apart in the log, registers byte 0 = 0 afterwards).
